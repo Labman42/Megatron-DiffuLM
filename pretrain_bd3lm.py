@@ -167,6 +167,139 @@ def _bd3lm_flex_mask_fn(b, h, q_idx, kv_idx, *, block_size, n):
     return block_diagonal | offset_block_causal | block_causal
 
 
+def _create_bd3lm_sft_attention_mask(
+    prompt_len: int, response_len: int, block_size: int, device: torch.device,
+) -> torch.Tensor:
+    """Build the SFT-optimized BD3LM three-segment attention mask.
+
+    Instead of doubling the full sequence [x_t | x_0] (2L), we use a compact
+    three-segment layout: [prompt | resp_xt | resp_x0] (P + 2R total).
+
+    This saves prompt_len tokens of redundancy since prompt is never masked.
+
+    Layout:
+        positions [0, P)        : prompt  (clean, global context)
+        positions [P, P+R)      : resp_xt (noised response)
+        positions [P+R, P+2R)   : resp_x0 (clean response)
+
+    Attention rules:
+        prompt   → prompt:     full bidirectional (within prompt)
+        resp_xt  → prompt:     full (all resp_xt can see all prompt)
+        resp_xt  → resp_xt:    block diagonal (same block only)
+        resp_xt  → resp_x0:    offset block causal (earlier blocks only)
+        resp_x0  → prompt:     full (all resp_x0 can see all prompt)
+        resp_x0  → resp_x0:    block causal (current + earlier blocks)
+        resp_x0  → resp_xt:    NOT allowed
+        prompt   → resp_xt:    NOT allowed
+        prompt   → resp_x0:    NOT allowed
+
+    Args:
+        prompt_len: Number of prompt tokens (P).
+        response_len: Number of response tokens (R).
+        block_size: Block size for diffusion blocks.
+        device: Target device.
+
+    Returns:
+        Boolean attention mask of shape [1, 1, P+2R, P+2R].
+    """
+    P = prompt_len
+    R = response_len
+    T = P + 2 * R  # total length
+
+    q_idx = torch.arange(T, device=device).unsqueeze(1)   # [T, 1]
+    kv_idx = torch.arange(T, device=device).unsqueeze(0)  # [1, T]
+
+    # Segment flags
+    is_prompt_q = q_idx < P
+    is_prompt_kv = kv_idx < P
+    is_resp_xt_q = (q_idx >= P) & (q_idx < P + R)
+    is_resp_xt_kv = (kv_idx >= P) & (kv_idx < P + R)
+    is_resp_x0_q = q_idx >= P + R
+    is_resp_x0_kv = kv_idx >= P + R
+
+    # Block indices for response tokens (relative to response start)
+    resp_block_q = torch.where(
+        is_resp_xt_q, (q_idx - P) // block_size,
+        torch.where(is_resp_x0_q, (q_idx - P - R) // block_size, torch.zeros_like(q_idx))
+    )
+    resp_block_kv = torch.where(
+        is_resp_xt_kv, (kv_idx - P) // block_size,
+        torch.where(is_resp_x0_kv, (kv_idx - P - R) // block_size, torch.zeros_like(kv_idx))
+    )
+
+    # 1. Prompt ↔ Prompt: full bidirectional
+    prompt_self = is_prompt_q & is_prompt_kv
+
+    # 2. resp_xt → prompt: full attention
+    resp_xt_to_prompt = is_resp_xt_q & is_prompt_kv
+
+    # 3. resp_xt ↔ resp_xt: block diagonal (same block)
+    resp_xt_bd = is_resp_xt_q & is_resp_xt_kv & (resp_block_q == resp_block_kv)
+
+    # 4. resp_xt → resp_x0: offset block causal (strictly earlier blocks)
+    resp_xt_to_x0 = is_resp_xt_q & is_resp_x0_kv & (resp_block_q > resp_block_kv)
+
+    # 5. resp_x0 → prompt: full attention
+    resp_x0_to_prompt = is_resp_x0_q & is_prompt_kv
+
+    # 6. resp_x0 ↔ resp_x0: block causal (current + earlier blocks)
+    resp_x0_bc = is_resp_x0_q & is_resp_x0_kv & (resp_block_q >= resp_block_kv)
+
+    mask = (prompt_self | resp_xt_to_prompt | resp_xt_bd | resp_xt_to_x0
+            | resp_x0_to_prompt | resp_x0_bc)
+
+    return mask.unsqueeze(0).unsqueeze(0)  # [1, 1, T, T]
+
+
+def _bd3lm_sft_flex_mask_fn(b, h, q_idx, kv_idx, *, block_size, prompt_len, response_len):
+    """Mask function for flex_attention SFT-optimized BD3LM.
+
+    Three-segment layout: [prompt(P) | resp_xt(R) | resp_x0(R)]
+    """
+    P = prompt_len
+    R = response_len
+
+    is_prompt_q = q_idx < P
+    is_prompt_kv = kv_idx < P
+    is_resp_xt_q = (q_idx >= P) & (q_idx < P + R)
+    is_resp_xt_kv = (kv_idx >= P) & (kv_idx < P + R)
+    is_resp_x0_q = q_idx >= P + R
+    is_resp_x0_kv = kv_idx >= P + R
+
+    resp_block_q = torch.where(
+        is_resp_xt_q, (q_idx - P) // block_size,
+        torch.where(is_resp_x0_q, (q_idx - P - R) // block_size, torch.zeros_like(q_idx))
+    )
+    resp_block_kv = torch.where(
+        is_resp_xt_kv, (kv_idx - P) // block_size,
+        torch.where(is_resp_x0_kv, (kv_idx - P - R) // block_size, torch.zeros_like(kv_idx))
+    )
+
+    prompt_self = is_prompt_q & is_prompt_kv
+    resp_xt_to_prompt = is_resp_xt_q & is_prompt_kv
+    resp_xt_bd = is_resp_xt_q & is_resp_xt_kv & (resp_block_q == resp_block_kv)
+    resp_xt_to_x0 = is_resp_xt_q & is_resp_x0_kv & (resp_block_q > resp_block_kv)
+    resp_x0_to_prompt = is_resp_x0_q & is_prompt_kv
+    resp_x0_bc = is_resp_x0_q & is_resp_x0_kv & (resp_block_q >= resp_block_kv)
+
+    return (prompt_self | resp_xt_to_prompt | resp_xt_bd | resp_xt_to_x0
+            | resp_x0_to_prompt | resp_x0_bc)
+
+
+def _create_bd3lm_sft_flex_block_mask(
+    prompt_len: int, response_len: int, block_size: int, device: torch.device,
+):
+    """Create flex_attention BlockMask for SFT-optimized BD3LM."""
+    from functools import partial as _partial
+    T = prompt_len + 2 * response_len
+
+    mask_fn = _partial(
+        _bd3lm_sft_flex_mask_fn,
+        block_size=block_size, prompt_len=prompt_len, response_len=response_len,
+    )
+    return create_block_mask(mask_fn, B=None, H=None, Q_LEN=T, KV_LEN=T, device=device)
+
+
 def _create_bd3lm_flex_block_mask(seq_len_2l: int, block_size: int, device: torch.device):
     """Create a flex_attention BlockMask for BD3LM.
 
@@ -371,12 +504,17 @@ def bd3lm_forward_step(data_iterator, model):
             return masked_mask, bd3lm_loss_mask
 
         if is_pp_first and tokens is not None:
-            # === First PP stage: apply diffusion masking and build doubled input ===
+            # === First PP stage: apply diffusion masking and build input ===
             b, l = tokens.shape
             device = tokens.device
             tp_rank = parallel_state.get_tensor_model_parallel_rank()
             tp_group = parallel_state.get_tensor_model_parallel_group()
             tp_src = parallel_state.get_tensor_model_parallel_src_rank()
+
+            # Detect SFT mode: check if loss_mask has leading zeros (prompt tokens).
+            # In SFT, loss_mask=0 for prompt, 1 for response. We use the compact
+            # three-segment layout [prompt | resp_xt | resp_x0] to save memory.
+            use_sft_compact = getattr(args, 'sft', False)
 
             if tp_rank == 0:
                 masked_mask, bd3lm_loss_mask = _compute_bd3lm_loss_mask(loss_mask, b, l, device)
@@ -384,39 +522,113 @@ def bd3lm_forward_step(data_iterator, model):
                 noised_input_ids = torch.where(
                     masked_mask, torch.tensor(mask_token_id, device=device), tokens
                 )
+
+            if use_sft_compact:
+                # ---- SFT compact layout: [prompt | resp_xt | resp_x0] ----
+                # Detect prompt length per sample (first contiguous loss_mask==0 region).
+                # For simplicity, use a uniform prompt_len = min across batch.
+                if tp_rank == 0:
+                    # Find prompt length: number of leading zeros in loss_mask per sample.
+                    # Use the minimum across batch for uniform layout.
+                    prompt_lens = []
+                    for i in range(b):
+                        mask_row = loss_mask[i]
+                        # Find first position where loss_mask > 0
+                        nonzero = (mask_row > 0).nonzero(as_tuple=True)[0]
+                        plen = nonzero[0].item() if len(nonzero) > 0 else l
+                        prompt_lens.append(plen)
+                    prompt_len = min(prompt_lens)
+                    response_len = l - prompt_len
+
+                    # Build compact inputs
+                    prompt_tokens = tokens[:, :prompt_len]                # [b, P]
+                    resp_xt = noised_input_ids[:, prompt_len:]            # [b, R]
+                    resp_x0 = tokens[:, prompt_len:]                      # [b, R]
+                    # [prompt | resp_xt | resp_x0] shape [b, P+2R]
+                    compact_input_ids = torch.cat([prompt_tokens, resp_xt, resp_x0], dim=1)
+
+                    # Loss mask: only resp_xt positions (middle segment) have non-zero weights.
+                    # Extract resp_xt loss weights from bd3lm_loss_mask's first half.
+                    resp_loss_weights = bd3lm_loss_mask[:, prompt_len:l]   # [b, R] from first half
+                    zero_prompt = torch.zeros(b, prompt_len, dtype=resp_loss_weights.dtype, device=device)
+                    zero_x0 = torch.zeros(b, response_len, dtype=resp_loss_weights.dtype, device=device)
+                    compact_loss_mask = torch.cat([zero_prompt, resp_loss_weights, zero_x0], dim=1)  # [b, P+2R]
+
+                    # Labels: prompt=0 (ignored), resp_xt=clean tokens (targets), resp_x0=0 (ignored)
+                    zero_p_labels = torch.zeros(b, prompt_len, dtype=tokens.dtype, device=device)
+                    resp_labels = tokens[:, prompt_len:]                   # [b, R]
+                    zero_x0_labels = torch.zeros(b, response_len, dtype=tokens.dtype, device=device)
+                    compact_labels = torch.cat([zero_p_labels, resp_labels, zero_x0_labels], dim=1)
+
+                    # Metadata tensors for broadcast
+                    meta = torch.tensor([prompt_len, response_len], dtype=torch.long, device=device)
+                else:
+                    meta = torch.empty(2, dtype=torch.long, device=device)
+
+                # Broadcast metadata, then build on non-TP-rank-0
+                torch.distributed.broadcast(meta, tp_src, group=tp_group)
+                prompt_len = meta[0].item()
+                response_len = meta[1].item()
+                total_len = prompt_len + 2 * response_len
+
+                if tp_rank != 0:
+                    compact_input_ids = torch.empty(b, total_len, dtype=tokens.dtype, device=device)
+                    compact_loss_mask = torch.empty(b, total_len, dtype=torch.float32, device=device)
+                    compact_labels = torch.empty(b, total_len, dtype=tokens.dtype, device=device)
+
+                torch.distributed.broadcast(compact_input_ids, tp_src, group=tp_group)
+                torch.distributed.broadcast(compact_loss_mask, tp_src, group=tp_group)
+                torch.distributed.broadcast(compact_labels, tp_src, group=tp_group)
+
+                # Position IDs: [0..P-1, P..P+R-1, P..P+R-1] — response positions shared
+                prompt_pos = torch.arange(prompt_len, device=device)
+                resp_pos = torch.arange(prompt_len, prompt_len + response_len, device=device)
+                compact_pos = torch.cat([prompt_pos, resp_pos, resp_pos]).unsqueeze(0).expand(b, -1)
+
+                # Block attention mask (three-segment)
+                attn_backend = getattr(args, 'diffusion_attn_backend', 'dense')
+                if attn_backend == 'flex' and _FLEX_AVAILABLE:
+                    block_attn_mask = _create_bd3lm_sft_flex_block_mask(
+                        prompt_len, response_len, block_size, device)
+                else:
+                    block_attn_mask = _create_bd3lm_sft_attention_mask(
+                        prompt_len, response_len, block_size, device)
+
+                output_tensor = model(
+                    compact_input_ids, compact_pos, block_attn_mask,
+                    labels=compact_labels, loss_mask=compact_loss_mask,
+                    packed_seq_params=packed_seq_params,
+                )
+                bd3lm_loss_mask = compact_loss_mask
+
             else:
-                noised_input_ids = torch.empty_like(tokens)
-                bd3lm_loss_mask = torch.empty(b, 2 * l, dtype=torch.float32, device=device)
+                # ---- Standard layout: [x_t | x_0] (2L) ----
+                if tp_rank != 0:
+                    noised_input_ids = torch.empty_like(tokens)
+                    bd3lm_loss_mask = torch.empty(b, 2 * l, dtype=torch.float32, device=device)
 
-            torch.distributed.broadcast(noised_input_ids, tp_src, group=tp_group)
-            torch.distributed.broadcast(bd3lm_loss_mask, tp_src, group=tp_group)
+                torch.distributed.broadcast(noised_input_ids, tp_src, group=tp_group)
+                torch.distributed.broadcast(bd3lm_loss_mask, tp_src, group=tp_group)
 
-            # Doubled input: [x_t | x_0], shape [b, 2L].
-            concat_input_ids = torch.cat([noised_input_ids, tokens], dim=1)  # [b, 2L]
+                concat_input_ids = torch.cat([noised_input_ids, tokens], dim=1)  # [b, 2L]
 
-            # Repeated position IDs: [0..L-1, 0..L-1], shape [b, 2L].
-            base_pos = torch.arange(l, device=device).unsqueeze(0).expand(b, l)
-            concat_position_ids = torch.cat([base_pos, base_pos], dim=1)  # [b, 2L]
+                base_pos = torch.arange(l, device=device).unsqueeze(0).expand(b, l)
+                concat_position_ids = torch.cat([base_pos, base_pos], dim=1)  # [b, 2L]
 
-            # Block attention mask.
-            attn_backend = getattr(args, 'diffusion_attn_backend', 'dense')
-            if attn_backend == 'flex' and _FLEX_AVAILABLE:
-                # flex_attention: compiled block-sparse mask, O(L) memory.
-                block_attn_mask = _create_bd3lm_flex_block_mask(2 * l, block_size, device)
-            else:
-                # Dense SDPA: [1, 1, 2L, 2L] boolean tensor, O(L^2) memory.
-                block_attn_mask = _create_bd3lm_attention_mask(2 * l, block_size, device)
+                attn_backend = getattr(args, 'diffusion_attn_backend', 'dense')
+                if attn_backend == 'flex' and _FLEX_AVAILABLE:
+                    block_attn_mask = _create_bd3lm_flex_block_mask(2 * l, block_size, device)
+                else:
+                    block_attn_mask = _create_bd3lm_attention_mask(2 * l, block_size, device)
 
-            # Labels for 2L sequence: first half = tokens (x_t targets), second half = 0 (masked out).
-            # loss_mask zero for second half ensures no gradient from x_0 predictions.
-            zero_labels = torch.zeros(b, l, dtype=tokens.dtype, device=device)
-            concat_labels = torch.cat([tokens, zero_labels], dim=1)  # [b, 2L]
+                zero_labels = torch.zeros(b, l, dtype=tokens.dtype, device=device)
+                concat_labels = torch.cat([tokens, zero_labels], dim=1)
 
-            output_tensor = model(
-                concat_input_ids, concat_position_ids, block_attn_mask,
-                labels=concat_labels, loss_mask=bd3lm_loss_mask,
-                packed_seq_params=packed_seq_params,
-            )
+                output_tensor = model(
+                    concat_input_ids, concat_position_ids, block_attn_mask,
+                    labels=concat_labels, loss_mask=bd3lm_loss_mask,
+                    packed_seq_params=packed_seq_params,
+                )
 
         elif is_pp_last:
             # === Last PP stage: compute bd3lm_loss_mask for loss function ===

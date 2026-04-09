@@ -185,5 +185,144 @@ class TestBD3LMAttentionPrecision:
         torch.testing.assert_close(out_dense, out_flex, atol=1e-2, rtol=1e-2)
 
 
+class TestBD3LMSftCompactMask:
+    """Test the SFT-optimized three-segment BD3LM attention mask."""
+
+    def _import_sft_mask(self):
+        from pretrain_bd3lm import _create_bd3lm_sft_attention_mask
+        return _create_bd3lm_sft_attention_mask
+
+    def test_sft_mask_shape(self):
+        create = self._import_sft_mask()
+        P, R, bs = 8, 16, 4
+        mask = create(P, R, bs, torch.device('cpu'))
+        assert mask.shape == (1, 1, P + 2 * R, P + 2 * R)
+
+    def test_prompt_self_attention(self):
+        """Prompt tokens should see all other prompt tokens (full bidirectional)."""
+        create = self._import_sft_mask()
+        P, R, bs = 8, 16, 4
+        mask = create(P, R, bs, torch.device('cpu'))[0, 0]
+        # Prompt block [0:P, 0:P] should be all True
+        assert torch.all(mask[:P, :P]), "Prompt self-attention should be full bidirectional"
+
+    def test_prompt_cannot_see_response(self):
+        """Prompt tokens should NOT attend to response tokens."""
+        create = self._import_sft_mask()
+        P, R, bs = 8, 16, 4
+        mask = create(P, R, bs, torch.device('cpu'))[0, 0]
+        # Prompt → resp_xt and resp_x0 should be False
+        assert not torch.any(mask[:P, P:]), "Prompt should not see response segments"
+
+    def test_resp_xt_sees_prompt(self):
+        """All resp_xt tokens should see all prompt tokens."""
+        create = self._import_sft_mask()
+        P, R, bs = 8, 16, 4
+        mask = create(P, R, bs, torch.device('cpu'))[0, 0]
+        assert torch.all(mask[P:P+R, :P]), "resp_xt should see all prompt tokens"
+
+    def test_resp_x0_sees_prompt(self):
+        """All resp_x0 tokens should see all prompt tokens."""
+        create = self._import_sft_mask()
+        P, R, bs = 8, 16, 4
+        mask = create(P, R, bs, torch.device('cpu'))[0, 0]
+        assert torch.all(mask[P+R:, :P]), "resp_x0 should see all prompt tokens"
+
+    def test_resp_xt_block_diagonal(self):
+        """resp_xt tokens should only see same-block resp_xt tokens."""
+        create = self._import_sft_mask()
+        P, R, bs = 4, 16, 4
+        mask = create(P, R, bs, torch.device('cpu'))[0, 0]
+        xt_self = mask[P:P+R, P:P+R]
+        for i in range(R):
+            bi = i // bs
+            for j in range(R):
+                bj = j // bs
+                if bi == bj:
+                    assert xt_self[i, j], f"xt[{i}] should attend to xt[{j}] (same block)"
+                else:
+                    assert not xt_self[i, j], f"xt[{i}] should NOT attend to xt[{j}] (diff block)"
+
+    def test_resp_xt_offset_block_causal_to_x0(self):
+        """resp_xt should see strictly earlier resp_x0 blocks."""
+        create = self._import_sft_mask()
+        P, R, bs = 4, 16, 4
+        mask = create(P, R, bs, torch.device('cpu'))[0, 0]
+        xt_to_x0 = mask[P:P+R, P+R:]
+        for i in range(R):
+            bi = i // bs
+            for j in range(R):
+                bj = j // bs
+                if bi > bj:
+                    assert xt_to_x0[i, j], f"xt[{i}] should attend to x0[{j}] (earlier block)"
+                else:
+                    assert not xt_to_x0[i, j], f"xt[{i}] should NOT attend to x0[{j}]"
+
+    def test_resp_x0_block_causal(self):
+        """resp_x0 should see current and earlier resp_x0 blocks."""
+        create = self._import_sft_mask()
+        P, R, bs = 4, 16, 4
+        mask = create(P, R, bs, torch.device('cpu'))[0, 0]
+        x0_self = mask[P+R:, P+R:]
+        for i in range(R):
+            bi = i // bs
+            for j in range(R):
+                bj = j // bs
+                if bj <= bi:
+                    assert x0_self[i, j], f"x0[{i}] should attend to x0[{j}] (block causal)"
+                else:
+                    assert not x0_self[i, j], f"x0[{i}] should NOT attend to x0[{j}]"
+
+    def test_resp_x0_cannot_see_resp_xt(self):
+        """resp_x0 should NOT attend to resp_xt."""
+        create = self._import_sft_mask()
+        P, R, bs = 8, 16, 4
+        mask = create(P, R, bs, torch.device('cpu'))[0, 0]
+        assert not torch.any(mask[P+R:, P:P+R]), "resp_x0 should not see resp_xt"
+
+    def test_compact_saves_memory(self):
+        """Verify compact mask is smaller than full 2L mask."""
+        create = self._import_sft_mask()
+        P, R, bs = 32, 32, 8
+        L = P + R  # full sequence length
+        compact_mask = create(P, R, bs, torch.device('cpu'))
+        full_mask = _create_bd3lm_attention_mask(2 * L, bs, torch.device('cpu'))
+        compact_size = compact_mask.nelement()
+        full_size = full_mask.nelement()
+        assert compact_size < full_size, (
+            f"Compact mask ({compact_size}) should be smaller than full ({full_size})"
+        )
+        # For P=32, R=32: compact = (32+64)^2 = 9216, full = (128)^2 = 16384
+        savings = 1.0 - compact_size / full_size
+        print(f"Memory savings: {savings:.1%} (compact={compact_size}, full={full_size})")
+
+    @pytest.mark.skipif(not _FLEX_AVAILABLE, reason="flex_attention not available")
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_sft_flex_matches_dense(self):
+        """Verify SFT flex_attention matches dense mask."""
+        from pretrain_bd3lm import _create_bd3lm_sft_flex_block_mask
+        P, R, bs = 8, 16, 4
+        device = torch.device('cuda')
+
+        dense = self._import_sft_mask()(P, R, bs, device)[0, 0]
+        flex_mask = _create_bd3lm_sft_flex_block_mask(P, R, bs, device)
+
+        T = P + 2 * R
+        b_test, nh, hd = 1, 1, 32
+        torch.manual_seed(42)
+        q = torch.randn(b_test, nh, T, hd, device=device)
+        k = torch.randn(b_test, nh, T, hd, device=device)
+        v = torch.randn(b_test, nh, T, hd, device=device)
+        scale = 1.0 / math.sqrt(hd)
+
+        dense_float = torch.where(dense, 0.0, float('-inf')).unsqueeze(0).unsqueeze(0)
+        out_dense = F.scaled_dot_product_attention(q, k, v, attn_mask=dense_float, scale=scale)
+
+        from torch.nn.attention.flex_attention import flex_attention
+        out_flex = flex_attention(q, k, v, block_mask=flex_mask, scale=scale)
+
+        torch.testing.assert_close(out_dense, out_flex, atol=1e-4, rtol=1e-4)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
