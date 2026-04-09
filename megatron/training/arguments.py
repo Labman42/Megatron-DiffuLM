@@ -2920,6 +2920,11 @@ def _add_diffusion_args(parser):
                        help='Token ID for [MASK] in diffusion models. Required for diffusion training.')
     group.add_argument('--diffusion-block-size', type=int, default=32,
                        help='Block size for BD3LM block diffusion training.')
+    group.add_argument('--diffusion-attn-backend', type=str, default='dense',
+                       choices=['dense', 'flex'],
+                       help='Attention backend for BD3LM block diffusion. '
+                            '"dense": O(L^2) boolean mask via DotProductAttention. '
+                            '"flex": block-sparse via flex_attention (PyTorch >= 2.5, more efficient).')
     group.add_argument('--diffusion-a2d-source-model', type=str, default=None,
                        help='Path to a Megatron checkpoint converted from an AR model via A2D '
                             '(AutoRegressive-to-Diffusion). When set, the checkpoint is loaded '

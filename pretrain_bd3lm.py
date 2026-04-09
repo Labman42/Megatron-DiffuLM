@@ -31,7 +31,7 @@ from typing import Optional
 
 import torch
 
-from diffusion_builders import diffusion_builder
+from diffusion_builders import bd3lm_builder
 from megatron.core import parallel_state
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.datasets.gpt_dataset import GPTDataset, GPTDatasetConfig, MockGPTDataset
@@ -73,7 +73,7 @@ def _get_scheduler():
 
 
 def _create_bd3lm_attention_mask(seq_len_2l: int, block_size: int, device: torch.device) -> torch.Tensor:
-    """Build the BD3LM block attention mask for SDPA.
+    """Build the BD3LM block attention mask as a dense boolean tensor for SDPA.
 
     Constructs a [1, 1, 2L, 2L] boolean tensor where True means the query at
     position q can attend to the key at position kv.  The mask is composed of
@@ -82,6 +82,8 @@ def _create_bd3lm_attention_mask(seq_len_2l: int, block_size: int, device: torch
     - M_BD  (Block Diagonal):       same block, same segment (x_t↔x_t or x_0↔x_0)
     - M_OBC (Offset Block Causal):  x_t query attends to earlier x_0 key blocks
     - M_BC  (Block Causal):         x_0 query attends to current and earlier x_0 blocks
+
+    Memory: O(L^2). For long sequences, prefer flex_attention backend.
 
     Args:
         seq_len_2l: Total doubled sequence length (2 * L).
@@ -116,6 +118,84 @@ def _create_bd3lm_attention_mask(seq_len_2l: int, block_size: int, device: torch
 
     mask = block_diagonal | offset_block_causal | block_causal  # [2L, 2L]
     return mask.unsqueeze(0).unsqueeze(0)  # [1, 1, 2L, 2L]
+
+
+# ---------------------------------------------------------------------------
+# flex_attention backend (PyTorch 2.5+)
+# ---------------------------------------------------------------------------
+# flex_attention uses a compiled mask function instead of a dense O(L^2) tensor.
+# This is significantly more memory-efficient and faster for long sequences.
+
+_FLEX_AVAILABLE = False
+try:
+    from torch.nn.attention.flex_attention import (
+        create_block_mask,
+        flex_attention as _flex_attention,
+    )
+    _FLEX_AVAILABLE = True
+except ImportError:
+    pass
+
+
+def _bd3lm_flex_mask_fn(b, h, q_idx, kv_idx, *, block_size, n):
+    """Mask function for flex_attention's create_block_mask.
+
+    This is the pointwise mask function that flex_attention compiles into an
+    efficient block-sparse kernel. It must be a pure function of the indices.
+
+    Matches dllm's _create_bd3lm_attention_mask exactly.
+
+    Args:
+        b, h: Batch and head indices (unused for mask logic).
+        q_idx, kv_idx: Query and key position indices.
+        block_size: Diffusion block size.
+        n: Original sequence length L (half of the 2L total).
+
+    Returns:
+        Boolean mask value for position (q_idx, kv_idx).
+    """
+    x0_flag_q = q_idx >= n
+    x0_flag_kv = kv_idx >= n
+
+    block_q = torch.where(x0_flag_q, (q_idx - n) // block_size, q_idx // block_size)
+    block_kv = torch.where(x0_flag_kv, (kv_idx - n) // block_size, kv_idx // block_size)
+
+    block_diagonal = (block_q == block_kv) & (x0_flag_q == x0_flag_kv)
+    offset_block_causal = (block_q > block_kv) & x0_flag_kv & ~x0_flag_q
+    block_causal = (block_q >= block_kv) & x0_flag_kv & x0_flag_q
+
+    return block_diagonal | offset_block_causal | block_causal
+
+
+def _create_bd3lm_flex_block_mask(seq_len_2l: int, block_size: int, device: torch.device):
+    """Create a flex_attention BlockMask for BD3LM.
+
+    Uses torch.nn.attention.flex_attention.create_block_mask to compile
+    the mask function into a block-sparse representation. This avoids
+    materializing the full O(L^2) dense mask.
+
+    Args:
+        seq_len_2l: Total doubled sequence length (2 * L).
+        block_size: Diffusion block size.
+        device: Target device.
+
+    Returns:
+        BlockMask object for use with flex_attention.
+    """
+    from functools import partial as _partial
+    n = seq_len_2l // 2
+
+    mask_fn = _partial(_bd3lm_flex_mask_fn, block_size=block_size, n=n)
+
+    block_mask = create_block_mask(
+        mask_fn,
+        B=None,
+        H=None,
+        Q_LEN=seq_len_2l,
+        KV_LEN=seq_len_2l,
+        device=device,
+    )
+    return block_mask
 
 
 def get_batch(data_iterator, vp_stage: Optional[int] = None):
@@ -318,8 +398,14 @@ def bd3lm_forward_step(data_iterator, model):
             base_pos = torch.arange(l, device=device).unsqueeze(0).expand(b, l)
             concat_position_ids = torch.cat([base_pos, base_pos], dim=1)  # [b, 2L]
 
-            # Block attention mask: [1, 1, 2L, 2L].
-            block_attn_mask = _create_bd3lm_attention_mask(2 * l, block_size, device)
+            # Block attention mask.
+            attn_backend = getattr(args, 'diffusion_attn_backend', 'dense')
+            if attn_backend == 'flex' and _FLEX_AVAILABLE:
+                # flex_attention: compiled block-sparse mask, O(L) memory.
+                block_attn_mask = _create_bd3lm_flex_block_mask(2 * l, block_size, device)
+            else:
+                # Dense SDPA: [1, 1, 2L, 2L] boolean tensor, O(L^2) memory.
+                block_attn_mask = _create_bd3lm_attention_mask(2 * l, block_size, device)
 
             # Labels for 2L sequence: first half = tokens (x_t targets), second half = 0 (masked out).
             # loss_mask zero for second half ensures no gradient from x_0 predictions.
@@ -444,7 +530,7 @@ if __name__ == "__main__":
 
     pretrain(
         train_valid_test_datasets_provider,
-        partial(model_provider, diffusion_builder),
+        partial(model_provider, bd3lm_builder),
         ModelType.encoder_or_decoder,
         bd3lm_forward_step,
         args_defaults={'tokenizer_type': 'NullTokenizer'},

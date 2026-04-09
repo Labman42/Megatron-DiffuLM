@@ -141,3 +141,52 @@ def get_diffusion_layer_local_spec(qk_layernorm: bool = False):
             },
         ),
     )
+
+
+def get_bd3lm_flex_layer_local_spec(qk_layernorm: bool = False):
+    """BD3LM layer spec using flex_attention for block-sparse attention.
+
+    Uses FlexDotProductAttention which dispatches to torch.nn.attention.flex_attention
+    when a BlockMask is provided. This avoids materializing the full O(L^2) dense
+    attention mask and is significantly faster for long sequences.
+
+    Requires PyTorch >= 2.5.
+
+    Args:
+        qk_layernorm: Whether to apply layernorm to queries/keys (e.g. Qwen3/SDAR).
+    """
+    from megatron.core.models.diffusion.bd3lm_attention import FlexDotProductAttention
+
+    qk_norm = LNImpl if qk_layernorm else IdentityOp
+
+    return ModuleSpec(
+        module=TransformerLayer,
+        submodules=TransformerLayerSubmodules(
+            input_layernorm=LNImpl,
+            self_attention=ModuleSpec(
+                module=SelfAttention,
+                params={"attn_mask_type": AttnMaskType.padding},
+                submodules=SelfAttentionSubmodules(
+                    linear_qkv=ColumnParallelLinear,
+                    core_attention=FlexDotProductAttention,
+                    linear_proj=RowParallelLinear,
+                    q_layernorm=qk_norm,
+                    k_layernorm=qk_norm,
+                ),
+            ),
+            self_attn_bda=get_bias_dropout_add,
+            pre_mlp_layernorm=LNImpl,
+            mlp=ModuleSpec(
+                module=MLP,
+                submodules=MLPSubmodules(
+                    linear_fc1=ColumnParallelLinear,
+                    linear_fc2=RowParallelLinear,
+                ),
+            ),
+            mlp_bda=get_bias_dropout_add,
+            sharded_state_dict_keys_map={
+                "input_layernorm.": "self_attention.linear_qkv.layer_norm_",
+                "pre_mlp_layernorm.": "mlp.linear_fc1.layer_norm_",
+            },
+        ),
+    )
