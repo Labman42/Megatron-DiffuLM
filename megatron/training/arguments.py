@@ -81,6 +81,7 @@ def add_megatron_arguments(parser: argparse.ArgumentParser):
     parser = _add_msc_args(parser)
     parser = _add_kitchen_quantization_arguments(parser)
     parser = _add_sft_args(parser)
+    parser = _add_diffusion_args(parser)
 
     return parser
 
@@ -2899,4 +2900,30 @@ def _add_sft_args(parser):
     group.add_argument('--sft', action="store_true", help='Megatron SFT training')
     group.add_argument('--sft-tokenizer-prompt-format', type=str, default="nemotron-h-aligned",
                        help='SFT prompt format.')
+    return parser
+
+
+def _add_diffusion_args(parser):
+    group = parser.add_argument_group(title='Diffusion training')
+    group.add_argument('--diffusion-time-epsilon', type=float, default=1e-3,
+                       help='Lower bound for diffusion timestep sampling t ~ U[epsilon, 1).')
+    group.add_argument('--diffusion-alpha-scheduler', type=str, default='LinearAlphaScheduler',
+                       choices=['LinearAlphaScheduler', 'CosineAlphaScheduler'],
+                       help='Alpha scheduler for masking rate.')
+    group.add_argument('--diffusion-loss-weight-type', type=str, default='scheduler',
+                       choices=['scheduler', 'uniform'],
+                       help='Type of loss weighting: scheduler-based or uniform.')
+    group.add_argument('--diffusion-loss-norm-type', type=str, default='token',
+                       choices=['token', 'sequence', 'batch'],
+                       help='Loss normalization: by total valid tokens, per-sequence, or per-batch.')
+    group.add_argument('--diffusion-mask-token-id', type=int, default=None,
+                       help='Token ID for [MASK] in diffusion models. Required for diffusion training.')
+    group.add_argument('--diffusion-block-size', type=int, default=32,
+                       help='Block size for BD3LM block diffusion training.')
+    group.add_argument('--diffusion-a2d-source-model', type=str, default=None,
+                       help='Path to a Megatron checkpoint converted from an AR model via A2D '
+                            '(AutoRegressive-to-Diffusion). When set, the checkpoint is loaded '
+                            'with strict=False so the mask token embedding can be randomly '
+                            'initialized. Use tools/convert_a2d_to_megatron.py to produce the '
+                            'checkpoint.')
     return parser
