@@ -41,6 +41,115 @@ Install Megatron Core with pip:
     ```
 
 
+# Diffusion Language Model Training
+
+This fork extends Megatron-LM with industrial-grade distributed training for
+**Diffusion Language Models (dLLMs)**, precision-aligned with the
+[dllm](https://github.com/ML-GSAI/dllm) reference (< 1e-5 relative error) and
+compatible with the full TP / PP / DP / CP parallelism stack.
+
+| Paradigm | Entry point | Description | Reference |
+|----------|-------------|-------------|-----------|
+| **MDLM** | `pretrain_diffusion.py` | Masked diffusion (LLaDA, Dream, Qwen3-A2D) | [arXiv:2406.07524](https://arxiv.org/abs/2406.07524) |
+| **BD3LM** | `pretrain_bd3lm.py` | Block diffusion (SDAR) with dense or `flex_attention` backend | [arXiv:2503.09573](https://arxiv.org/abs/2503.09573) |
+| **EditFlow** | `pretrain_editflow.py` | Edit-based diffusion (insertion / deletion / substitution) | dllm |
+| **A2D** | `tools/convert_a2d_to_megatron.py` | HF AR checkpoint → Megatron diffusion checkpoint | dllm |
+
+See **[docs/diffusion_training.md](./docs/diffusion_training.md)** for the full
+guide (architecture, configuration reference, SFT mode, multi-GPU launching).
+
+## Quick Examples
+
+**Convert a HF AR checkpoint to Megatron diffusion format** (Qwen3, Qwen2,
+LLaMA, SDAR, LLaDA supported):
+
+```bash
+python tools/convert_a2d_to_megatron.py \
+    --hf-model-path /path/to/Qwen3-1.7B-Base \
+    --output-path /path/to/megatron_ckpt \
+    --mask-token-id 151936 --add-mask-at-end
+```
+
+**MDLM pretrain / SFT** (`pretrain_diffusion.py`):
+
+```bash
+CUDA_DEVICE_MAX_CONNECTIONS=1 torchrun --nproc-per-node=8 pretrain_diffusion.py \
+    --load /path/to/megatron_ckpt --no-load-optim --no-load-rng \
+    --diffusion-mask-token-id 151936 \
+    --diffusion-alpha-scheduler LinearAlphaScheduler \
+    --tensor-model-parallel-size 2 --pipeline-model-parallel-size 2 \
+    --bf16 --transformer-impl local \
+    --data-path /path/to/megatron-data --tokenizer-type NullTokenizer \
+    --vocab-size 151936 --padded-vocab-size 151937 \
+    --num-layers 28 --hidden-size 2048 --num-attention-heads 16 \
+    --num-query-groups 8 --group-query-attention --qk-layernorm \
+    --ffn-hidden-size 6144 --swiglu --normalization RMSNorm --disable-bias-linear \
+    --position-embedding-type rope --rotary-base 1000000 \
+    --seq-length 2048 --max-position-embeddings 32768 \
+    --micro-batch-size 2 --global-batch-size 16 \
+    --train-iters 1000 --lr 1e-4 --min-lr 1e-6 \
+    --lr-decay-style cosine --lr-warmup-iters 50 \
+    --split 100,0,0 --log-interval 10 --save /path/to/out
+# Add --sft for SFT mode (loss masked on prompt tokens).
+```
+
+**BD3LM block diffusion** (`pretrain_bd3lm.py`) — supports two attention
+backends via `--diffusion-attn-backend {dense,flex}` (flex uses
+`torch.nn.attention.flex_attention`, PyTorch 2.5+, block-sparse). With
+`--sft`, BD3LM uses a compact 3-segment layout
+`[prompt | resp_xt | resp_x0]` that reduces the sequence length by up to
+~37% versus the standard `[x_t | x_0]` layout.
+
+```bash
+CUDA_DEVICE_MAX_CONNECTIONS=1 torchrun --nproc-per-node=8 pretrain_bd3lm.py \
+    --load /path/to/megatron_ckpt --no-load-optim --no-load-rng \
+    --diffusion-mask-token-id 151667 \
+    --diffusion-attn-backend flex \
+    --diffusion-block-size 32 \
+    --sft \
+    --tensor-model-parallel-size 2 --pipeline-model-parallel-size 1 \
+    --bf16 --transformer-impl local \
+    --data-path /path/to/megatron-data --tokenizer-type NullTokenizer \
+    --seq-length 2048 --max-position-embeddings 32768 \
+    --micro-batch-size 1 --global-batch-size 8 \
+    --train-iters 1000 --lr 5e-5 --min-lr 1e-6 \
+    --lr-decay-style cosine --lr-warmup-iters 50 \
+    --split 100,0,0 --log-interval 10 --save /path/to/out
+```
+
+**EditFlow training** (`pretrain_editflow.py`) — three-way diffusion with
+substitution, insertion, and deletion edits:
+
+```bash
+CUDA_DEVICE_MAX_CONNECTIONS=1 torchrun --nproc-per-node=8 pretrain_editflow.py \
+    --editflow-kappa-scheduler linear \
+    --editflow-mask-token-id 128255 \
+    --editflow-x0-length 128 \
+    --editflow-max-w 20.0 \
+    --bf16 --transformer-impl local \
+    --data-path /path/to/megatron-data --tokenizer-type NullTokenizer \
+    --seq-length 2048 --max-position-embeddings 32768 \
+    --micro-batch-size 1 --global-batch-size 8 \
+    --train-iters 1000 --lr 1e-4 --min-lr 1e-6 \
+    --lr-decay-style cosine --lr-warmup-iters 50 \
+    --split 100,0,0 --log-interval 10 --save /path/to/out
+```
+
+## Tests
+
+Diffusion-specific precision and end-to-end tests live under
+`tests/unit_tests/models/`:
+
+```bash
+pytest tests/unit_tests/models/test_diffusion_alpha_scheduler.py    # 23 scheduler tests
+pytest tests/unit_tests/models/test_diffusion_precision.py          # 23 loss tests
+pytest tests/unit_tests/models/test_diffusion_e2e_precision.py      # 18 end-to-end tests
+pytest tests/unit_tests/models/test_bd3lm_flex_attention.py         # 17 flex backend tests
+pytest tests/unit_tests/models/test_editflow_kappa_scheduler.py     # 28 EditFlow scheduler tests
+```
+
+---
+
 # Latest News
 
 - **[2026/01]** **[Dynamic Context Parallelism](https://developer.nvidia.com/blog/speeding-up-variable-length-training-with-dynamic-context-parallelism-and-nvidia-megatron-core/)** - Up to 1.48x speedup for variable-length sequence training with adaptive CP sizing.

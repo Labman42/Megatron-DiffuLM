@@ -20,3 +20,15 @@ runs/
 # Sphinx documentation
 docs/_build
 docs/apidocs
+
+# Local agent/tooling artifacts
+AGENTS.md
+**/AGENTS.md
+.omc/
+.omx/
+knowledge/
+ckpt/
+
+# Local test scripts and data
+test*
+HELP.md
